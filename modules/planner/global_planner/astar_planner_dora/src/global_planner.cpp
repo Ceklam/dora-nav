@@ -369,20 +369,28 @@ PlanResult GlobalPlanner::plan(const nav_costmap::Pose2D& start, double gx, doub
         append(p);
       }
     append(last);
-    auto emit = [&](bool smooth) {
+    auto corners =
+        start_snapped ? dropCollinear(std::vector<Point>(raw.begin() + 1, raw.end())) : dropCollinear(raw);
+    if (start_snapped) corners.insert(corners.begin(), first);
+
+    enum class EmitResult { success, oversize, unsafe };
+    constexpr size_t max_points = 100000;
+    auto emit = [&](const std::vector<Point>& vertices, bool resampling) {
       r.poses = {first};
       r.keys = {0};
-      auto corners =
-          start_snapped ? dropCollinear(std::vector<Point>(raw.begin() + 1, raw.end())) : dropCollinear(raw);
-      if (start_snapped) corners.insert(corners.begin(), first);
+      r.access = 0;
       size_t key = 1;
-      const auto& vertices = smooth ? corners : raw;
       for (size_t i = 1; i < vertices.size(); i++) {
-        auto a = vertices[i - 1], b = vertices[i];
-        double dx = b[0] - a[0], dy = b[1] - a[1];
-        double count = smooth ? std::ceil(std::hypot(dx, dy) / cfg_.resample_m) : 1;
-        if (count > 100000 - r.poses.size()) return false;
-        for (int n = 1; n < count; n++) r.poses.push_back({a[0] + dx * n / count, a[1] + dy * n / count});
+        const auto& a = vertices[i - 1];
+        const auto& b = vertices[i];
+        const double dx = b[0] - a[0], dy = b[1] - a[1];
+        const double count = resampling ? std::ceil(std::hypot(dx, dy) / cfg_.resample_m) : 1;
+        if (!(count >= 1 && count <= max_points - r.poses.size())) return EmitResult::oversize;
+        const auto steps = static_cast<size_t>(count);
+        for (size_t n = 1; n < steps; n++) {
+          const double fraction = static_cast<double>(n) / count;
+          r.poses.push_back({a[0] + dx * fraction, a[1] + dy * fraction});
+        }
         r.poses.push_back(b);
         if (start_snapped && i == 1) r.access = r.poses.size() - 1;
         if (key < corners.size() && b == corners[key]) {
@@ -390,11 +398,14 @@ PlanResult GlobalPlanner::plan(const nav_costmap::Pose2D& start, double gx, doub
           key++;
         }
       }
-      return safe(r.poses, r.access);
+      return safe(r.poses, r.access) ? EmitResult::success : EmitResult::unsafe;
     };
-    if (!emit(cfg_.smoothing) && (!cfg_.smoothing || !emit(false))) {
+    auto emitted = emit(cfg_.smoothing ? corners : raw, cfg_.smoothing);
+    if (cfg_.smoothing && emitted == EmitResult::unsafe) emitted = emit(raw, true);
+    if (emitted != EmitResult::success) {
       r.poses.clear();
       r.keys.clear();
+      r.access = 0;
       r.reason = "unsafe_or_oversize_path";
       return r;
     }

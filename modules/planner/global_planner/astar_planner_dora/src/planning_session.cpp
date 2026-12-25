@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <limits>
 
 namespace astar_planner {
 namespace {
@@ -149,10 +150,13 @@ void PlanningSession::scan(const char* data, size_t size, double t) {
   require(size > 28 && size <= 28 + 4 * 16384 &&
               nav_costmap::parseScan(reinterpret_cast<const uint8_t*>(data), size, s) && std::isfinite(s.stamp) &&
               std::isfinite(s.angle_min) && std::isfinite(s.angle_increment) && s.range_min >= 0 &&
-              s.range_max > s.range_min && s.range_max <= 1e5 &&
-              std::any_of(s.ranges.begin(), s.ranges.end(),
-                          [&](float r) { return r >= s.range_min && r <= s.range_max; }),
-          "scan");
+              s.range_max > s.range_min && s.range_max <= 1e5 && !s.ranges.empty(),
+          "scan header");
+  const bool has_hit = std::any_of(s.ranges.begin(), s.ranges.end(),
+                                   [&](float r) { return r >= s.range_min && r <= s.range_max; });
+  const bool no_echo = std::all_of(s.ranges.begin(), s.ranges.end(),
+                                   [](float r) { return r == std::numeric_limits<float>::infinity(); });
+  require(has_hit || no_echo, "scan ranges");
   // No source generation on the wire. Associate only with the receiving
   // stream's unambiguous pair, never by comparing sensor and host stamps.
   // A newer pose can precede recovery status even while the old gate is closed.
@@ -406,9 +410,11 @@ std::optional<Reply> PlanningSession::input(double t, const std::string& port, c
     error = "scan_unavailable";
   else if (!current_)
     error = "no_pose";
-  // A pose can precede its status while the previous pair is still usable.
-  // A scan for the new pair fences every plan until projection or explicit loss.
-  if (error.empty() && !scans_.empty()) {
+  // A scan for the new pair fences planning until projection or explicit
+  // loss. A healthy status can leave the session temporarily without a pose.
+  const bool scan_waits_for_pose = waiting_for_pose_ && status_key_ && *status_key_ == scan_key_ &&
+                                   pending_.empty();
+  if (!scans_.empty() && (error.empty() || (error == "no_pose" && scan_waits_for_pose))) {
     if (goal) {
       path_.clear();
       access_ = 0;

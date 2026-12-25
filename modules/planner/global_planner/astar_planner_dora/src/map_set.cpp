@@ -1,15 +1,23 @@
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 #include "planner_config.h"
 namespace astar_planner {
 namespace fs = std::filesystem;
 namespace {
+constexpr int64_t kMaxPgmBytes = 32LL << 20;
+constexpr int64_t kMaxV2Cells = 4194304;
+// P5 uses one byte per cell. The file cap bounds the three costmap layers
+// and A*'s fixed grids, and signed cell IDs must fit y * width + x.
+constexpr int64_t kMaxV1Cells = std::min<int64_t>(kMaxPgmBytes, std::numeric_limits<int>::max());
+
 void require(bool ok, const std::string& msg) {
   if (!ok) throw std::runtime_error(msg);
 }
@@ -102,7 +110,7 @@ bool loadPlannerMap(const PlannerConfig& c, nav_costmap::OccupancyGrid& map, std
     require(a >= 0 && a < b && b <= 1 && (neg == 0 || neg == 1), "thresholds / negate");
     auto path = dir / image;
     stage = path.string();
-    file(path, 32 << 20);
+    file(path, kMaxPgmBytes);
     std::ifstream in(path, std::ios::binary);
     auto skip = [&] {
       while ((in >> std::ws).peek() == '#') in.ignore(65536, '\n');
@@ -117,16 +125,24 @@ bool loadPlannerMap(const PlannerConfig& c, nav_costmap::OccupancyGrid& map, std
     in >> h;
     skip();
     in >> m;
-    require(magic == "P5" && m == 255 && w > 0 && w <= 65536 && h > 0 && h <= 65536 && w * h <= 4194304 &&
+    require(in && magic == "P5" && m == 255 && w > 0 && w <= 65536 && h > 0 && h <= 65536 &&
                 std::isspace(in.get()),
             "P5 dimensions/maxval");
-    require(static_cast<uint64_t>(in.tellg()) + w * h == fs::file_size(path), "pixel length");
-    map.width = w;
-    map.height = h;
+    const int64_t cells = w * h;
+    const int64_t limit = c.v2 ? kMaxV2Cells : kMaxV1Cells;
+    require(cells <= limit, std::string(c.v2 ? "v2" : "v1") + " P5 cell count " + std::to_string(cells) +
+                                " exceeds limit " + std::to_string(limit));
+    const auto pixels_start = in.tellg();
+    const auto bytes = fs::file_size(path);
+    require(pixels_start >= 0 && static_cast<uintmax_t>(pixels_start) <= bytes &&
+                bytes - static_cast<uintmax_t>(pixels_start) == static_cast<uintmax_t>(cells),
+            "pixel length");
+    map.width = static_cast<int>(w);
+    map.height = static_cast<int>(h);
     map.resolution = res;
     map.origin_x = o[0].as<double>();
     map.origin_y = o[1].as<double>();
-    map.data.resize(w * h);
+    map.data.resize(static_cast<size_t>(cells));
     for (int r = h - 1; r >= 0; r--)
       for (int x = 0; x < w; x++) {
         int v = in.get();
