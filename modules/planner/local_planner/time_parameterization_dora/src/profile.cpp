@@ -13,7 +13,8 @@ bool within(double value, double upper) {
   return std::isfinite(value) && value <= upper + 1e-9 * (1 + std::abs(upper));
 }
 
-std::vector<Point> sample(const std::vector<XY>& path, const Config& c) {
+std::vector<Point> sample(const std::vector<XY>& path, const Config& c,
+                          std::vector<double>& headings) {
   if (path.size() > c.max_input) throw std::invalid_argument("input_budget");
   std::vector<XY> vertices;
   for (auto p : path) {
@@ -37,9 +38,13 @@ std::vector<Point> sample(const std::vector<XY>& path, const Config& c) {
   }
   std::vector<Point> out;
   out.reserve(count);
+  headings.reserve(count - 1);
   out.push_back({vertices.front(), 0});
   for (std::size_t i = 0; i < divisions.size(); ++i) {
     const auto a = vertices[i], b = vertices[i + 1];
+    // Reuse the original edge direction. Subtracting rounded samples at
+    // large coordinates can push a right angle past the rejection threshold.
+    const double heading = std::atan2(b.y - a.y, b.x - a.x);
     for (std::size_t j = 1; j <= divisions[i]; ++j) {
       const double f = static_cast<double>(j) / divisions[i];
       XY p = j == divisions[i]
@@ -51,6 +56,7 @@ std::vector<Point> sample(const std::vector<XY>& path, const Config& c) {
           std::abs(s - out.back().s - ds) > 1e-7 * ds)
         throw std::invalid_argument("precision");
       out.push_back({p, s});
+      headings.push_back(heading);
     }
   }
   return out;
@@ -61,15 +67,13 @@ double bound(const Point& a, const Point& b) {
                    std::abs(wrap(b.yaw - a.yaw)) / (b.s - a.s)});
 }
 
-void cap(std::vector<Point>& p, const Limits& l) {
-  auto heading = [&](std::size_t i) {
-    return std::atan2(p[i + 1].pos.y - p[i].pos.y, p[i + 1].pos.x - p[i].pos.x);
-  };
-  p.front().yaw = heading(0);
-  p.back().yaw = heading(p.size() - 2);
+void cap(std::vector<Point>& p, const std::vector<double>& headings,
+         const Limits& l) {
+  p.front().yaw = headings.front();
+  p.back().yaw = headings.back();
   for (std::size_t i = 1; i + 1 < p.size(); ++i) {
-    const double incoming = heading(i - 1);
-    const double turn = wrap(heading(i) - incoming);
+    const double incoming = headings[i - 1];
+    const double turn = wrap(headings[i] - incoming);
     if (std::abs(turn) > pi / 2 + 1e-10)
       throw std::invalid_argument("sharp_turn");
     p[i].yaw = wrap(incoming + turn / 2);
@@ -125,9 +129,10 @@ void validate(const Config& c) {
 
 std::vector<Point> plan(const std::vector<XY>& path, const Config& c) {
   validate(c);
-  auto p = sample(path, c);
+  std::vector<double> headings;
+  auto p = sample(path, c, headings);
   const auto& l = c.limits;
-  cap(p, l);
+  cap(p, headings, l);
   // Both passes only lower the envelope. Endpoints start at rest.
   auto reachable = [](const Point& from, Point& to, double rate) {
     to.v = std::min(
